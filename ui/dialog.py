@@ -1,442 +1,437 @@
-import os, math
-from typing import Optional
-from qgis.PyQt.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
-    QLineEdit, QCheckBox, QFileDialog, QMessageBox, QWidget,
-    QGroupBox, QGridLayout, QFormLayout, QSizePolicy, QSpacerItem
-)
-from qgis.PyQt.QtCore import Qt
-from qgis.core import (
-    QgsProject, QgsVectorLayer, QgsRasterLayer, QgsCoordinateReferenceSystem,
-    QgsCoordinateTransform, QgsWkbTypes, QgsFeatureRequest, QgsFeature, QgsGeometry,
-    QgsPointXY, QgsUnitTypes
-)
-from qgis.gui import QgsMapLayerComboBox
-try:
-    from qgis.core import QgsMapLayerProxyModel   # QGIS 3.28 LTR 正確位置
-except ImportError:
-    from qgis.gui import QgsMapLayerProxyModel    # 後備（少數客製環境）
+"""Main window: collects settings and runs the Processing algorithm in the background."""
+import datetime
+import os
 
-from ..core.sampling import GeometrySampler
-from ..core.assembler import AttributeAssembler
-from ..core.elevation import ElevationSampler
-from ..core.rounding import round_by_distance
-from ..core.azimuth import Azimuth
-from ..infra.layer_io import CRSGuard
-from ..infra.exporter import Exporter, sanitize_name
+from qgis.core import (Qgis, QgsApplication, QgsProcessingAlgRunnerTask, QgsProcessingContext,
+                       QgsProcessingFeatureSourceDefinition, QgsProcessingFeedback, QgsProject, QgsSettings,
+                       QgsRasterLayer, QgsVectorLayer)
+from qgis.gui import QgsCheckableComboBox, QgsDoubleSpinBox, QgsFieldComboBox, QgsFileWidget, QgsProcessingMapLayerComboBox, QgsRasterBandComboBox, QgsSpinBox
+from qgis.PyQt.QtCore import Qt, QUrl, pyqtSignal
+from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+                                 QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QSizePolicy, QTabWidget, QVBoxLayout, QWidget)
 
-WGS84 = QgsCoordinateReferenceSystem('EPSG:4326')
+from ..algorithm import CSV, HTML, PDF, SHP, XLSX, CreateNodesAlgorithm as Alg
+from ..compat import is_line
+from ..core.naming import safe_filename
+from ..i18n import tr
+from ..style import style_nodes
+
+KEY = "line_node_processor/"
+
+
+class _Feedback(QgsProcessingFeedback):
+    """Forwards messages to the window; the signal crosses from the worker thread safely."""
+    message = pyqtSignal(str, bool)
+
+    def __init__(self):
+        super().__init__(False)
+
+    def pushInfo(self, info):
+        super().pushInfo(info)
+        self.message.emit(info, False)
+
+    def pushWarning(self, warning):
+        super().pushWarning(warning)
+        self.message.emit("⚠ " + warning, False)
+
+    def reportError(self, error, fatalError=False):
+        super().reportError(error, fatalError)
+        self.message.emit("✖ " + error, True)
+
 
 class LineNodeProcessorDialog(QDialog):
-    def __init__(self, iface):
-        super().__init__(iface.mainWindow())
-        self.iface = iface
-        self.setWindowTitle("Line Node Processor")
-        self.setMinimumSize(800, 560)
-        self.setSizeGripEnabled(True)
-        self.setStyleSheet("""
-        QGroupBox { margin-top: 8px; }
-        QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 2px 4px 6px 4px; font-weight: 600; }
-        QLabel { margin: 0px; }
-        """)
+    def __init__(self, parent=None, message_bar=None):
+        super().__init__(parent)
+        self.bar = message_bar
+        self.task = self.feedback = self.context = None
+        self.folder = ""
+        self._measured = None
+        self.setWindowTitle(tr("Line Node Processor"))
+        self.setMinimumWidth(620)
+        self.alg = Alg()
+        self.alg.initAlgorithm()
 
-        # helper: fixed-width labels to avoid crowding
-        self.LABEL_W = 120
-        def _L(text: str) -> QLabel:
-            lab = QLabel(text)
-            lab.setFixedWidth(self.LABEL_W)
-            lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            return lab
-        self._L = _L
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._input_tab(), tr("Input"))
+        self.tabs.addTab(self._kp_tab(), tr("KP settings"))
+        self.tabs.addTab(self._output_tab(), tr("Outputs"))
+        self.log = QPlainTextEdit(readOnly=True)
+        self.tabs.addTab(self.log, tr("Log"))
 
-        # ---- Root grid (two columns) ----
-        root = QGridLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setHorizontalSpacing(12)
-        root.setVerticalSpacing(10)
+        self.status = QLabel(wordWrap=True)
+        self.progress = QProgressBar(textVisible=True)
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        buttons = QDialogButtonBox()
+        role = QDialogButtonBox.ButtonRole
+        self.btn_open = buttons.addButton(tr("Open folder"), role.HelpRole)
+        self.btn_run = buttons.addButton(tr("Run"), role.ActionRole)
+        self.btn_close = buttons.addButton(tr("Close"), role.RejectRole)
+        self.btn_run.setDefault(True)
+        self.btn_open.setVisible(False)
+        self.btn_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.folder)))
+        self.btn_run.clicked.connect(self._run_or_cancel)
+        self.btn_close.clicked.connect(self.close)
+        box = QVBoxLayout(self)
+        box.addWidget(self.tabs, 1)
+        box.addWidget(self.status)
+        box.addWidget(self.progress)
+        box.addWidget(buttons)
 
-        # ---- Left: Vector (Line) ----
-        grpVec = QGroupBox("Vector (Line)")
-        frmVec = QFormLayout(grpVec)
-        frmVec.setContentsMargins(8, 8, 8, 8)
-        frmVec.setHorizontalSpacing(10)
-        frmVec.setVerticalSpacing(8)
-        frmVec.setRowWrapPolicy(QFormLayout.DontWrapRows)
-        frmVec.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self._restore()
+        self._line_changed()
+        self._dem_changed()
+        self._sync()
 
-        self.cmbLine = QgsMapLayerComboBox()
-        self.cmbLine.setFilters(QgsMapLayerProxyModel.LineLayer)
-        self.cmbLine.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cmbLine.setMinimumContentsLength(18)
-
-        row_ext_vec = QHBoxLayout()
-        self.chkExtVec = QCheckBox("Use external file")
-        self.btnPickVec = QPushButton("Browse…"); self.btnPickVec.setEnabled(False)
-        row_ext_vec.addWidget(self.chkExtVec)
-        row_ext_vec.addWidget(self.btnPickVec)
-        row_ext_vec.addStretch(1)
-        row_ext_vec.setSpacing(8)
-
-        self.cmbGroup = QComboBox()
-        self.cmbGroup.addItem("(None)", "")
-
-        frmVec.addRow(self._L("Project line:"), self.cmbLine)
-        frmVec.addRow(self._L("External:"), self._wrap(row_ext_vec))
-        frmVec.addRow(self._L("Group field:"), self.cmbGroup)
-
-        # ---- Right: Raster (DEM) ----
-        grpRas = QGroupBox("Elevation (Raster)")
-        frmRas = QFormLayout(grpRas)
-        frmRas.setContentsMargins(8, 8, 8, 8)
-        frmRas.setHorizontalSpacing(10)
-        frmRas.setVerticalSpacing(8)
-        frmRas.setRowWrapPolicy(QFormLayout.DontWrapRows)
-        frmRas.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-
-        self.cmbRas = QgsMapLayerComboBox()
-        self.cmbRas.setFilters(QgsMapLayerProxyModel.RasterLayer)
-        self.cmbRas.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cmbRas.setMinimumContentsLength(18)
-
-        row_ext_ras = QHBoxLayout()
-        self.chkExtRas = QCheckBox("Use external file")
-        self.btnPickRas = QPushButton("Browse…"); self.btnPickRas.setEnabled(False)
-        row_ext_ras.addWidget(self.chkExtRas)
-        row_ext_ras.addWidget(self.btnPickRas)
-        row_ext_ras.addStretch(1)
-        row_ext_ras.setSpacing(8)
-
-        self.cmbBand = QComboBox()
-        self.cmbBand.addItem("1", 1)
-
-        frmRas.addRow(self._L("Project raster:"), self.cmbRas)
-        frmRas.addRow(self._L("External:"), self._wrap(row_ext_ras))
-        frmRas.addRow(self._L("DEM band:"), self.cmbBand)
-
-        # ---- Bottom: Sampling / Options ----
-        grpOpt = QGroupBox("Sampling / Options")
-        frmOpt = QFormLayout(grpOpt)
-        frmOpt.setContentsMargins(8, 8, 8, 8)
-        frmOpt.setHorizontalSpacing(10)
-        frmOpt.setVerticalSpacing(8)
-        frmOpt.setRowWrapPolicy(QFormLayout.DontWrapRows)
-        frmOpt.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-
-        self.txtDist = QLineEdit()
-        self.txtDist.setPlaceholderText("blank ⇒ vertices only")
-        self.txtDist.setClearButtonEnabled(True)
-
-        optRow = QHBoxLayout()
-        self.chkKeepVerts = QCheckBox("Preserve vertices"); self.chkKeepVerts.setChecked(True)
-        self.chkPreserveAttrs = QCheckBox("Keep attributes"); self.chkPreserveAttrs.setChecked(True)
-        self.chkWriteSHP = QCheckBox("Write Shapefile"); self.chkWriteSHP.setChecked(True)
-        optRow.setSpacing(14)
-        optRow.addWidget(self.chkKeepVerts)
-        optRow.addWidget(self.chkPreserveAttrs)
-        optRow.addWidget(self.chkWriteSHP)
-        optRow.addStretch(1)
-
-        outRow = QHBoxLayout()
-        self.txtOut = QLineEdit()
-        self.btnOut = QPushButton("Browse…")
-        outRow.addWidget(self.txtOut)
-        outRow.addWidget(self.btnOut)
-        outRow.setSpacing(8)
-
-        frmOpt.addRow(self._L("Distance (m):"), self.txtDist)
-        frmOpt.addRow(self._L("Options:"), self._wrap(optRow))
-        frmOpt.addRow(self._L("Output folder:"), self._wrap(outRow))
-
-        # ---- Buttons ----
-        btnRow = QHBoxLayout()
-        self.btnRun = QPushButton("Run")
-        self.btnClose = QPushButton("Close")
-        btnRow.addStretch(1)
-        btnRow.addWidget(self.btnRun)
-        btnRow.addWidget(self.btnClose)
-        btnRow.setSpacing(10)
-
-        # ---- place widgets to root grid ----
-        root.addWidget(grpVec, 0, 0)
-        root.addWidget(grpRas, 0, 1)
-        root.addWidget(grpOpt, 1, 0, 1, 2)
-        root.addLayout(btnRow, 2, 0, 1, 2)
-        root.setColumnStretch(0, 1)
-        root.setColumnStretch(1, 1)
-
-        # Signals
-        self.chkExtVec.toggled.connect(self.on_toggle_ext_vec)
-        self.chkExtRas.toggled.connect(self.on_toggle_ext_ras)
-        self.btnPickVec.clicked.connect(self.pick_vec)
-        self.btnPickRas.clicked.connect(self.pick_ras)
-        self.btnOut.clicked.connect(self.pick_out)
-        self.btnRun.clicked.connect(self.run_now)
-        self.btnClose.clicked.connect(self.close)
-
-        self.cmbLine.layerChanged.connect(self.on_line_layer_changed)
-        self.cmbRas.layerChanged.connect(self.on_raster_layer_changed)
-
-        # Project layer change listeners → update dependent combos
-        QgsProject.instance().layersAdded.connect(self.on_project_layers_changed)
-        QgsProject.instance().layersRemoved.connect(self.on_project_layers_changed)
-        QgsProject.instance().layerWasAdded.connect(self.on_project_layers_changed)
-
-        # Initial populate
-        self.on_line_layer_changed(self.cmbLine.currentLayer())
-        self.on_raster_layer_changed(self.cmbRas.currentLayer())
-
-    # ---- helper to embed QLayout into QFormLayout ----
-    def _wrap(self, layout):
+    # ---- pages -------------------------------------------------------
+    @staticmethod
+    def _page():
         w = QWidget()
-        w.setLayout(layout)
+        f = QFormLayout(w)
+        f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        f.setVerticalSpacing(10)
+        return w, f
+
+    def _input_tab(self):
+        w, f = self._page()
+        self.line = QgsProcessingMapLayerComboBox(self.alg.parameterDefinition(Alg.INPUT))
+        self.line.valueChanged.connect(self._line_changed)
+        self.group = QgsFieldComboBox()
+        self.group.setAllowEmptyFieldName(True)
+        self.group.fieldChanged.connect(lambda *_: self._sync())
+        self.group.setToolTip(tr("(None, one route per line)"))
+        self.continuous = QCheckBox(tr("KP runs continuously through each group"))
+        self.continuous.toggled.connect(lambda *_: self._sync())
+        self.order = QgsFieldComboBox()
+        self.order.setAllowEmptyFieldName(True)
+        self.order.setToolTip(tr("(Layer order)"))
+        self.dem = QgsProcessingMapLayerComboBox(self.alg.parameterDefinition(Alg.DEM))
+        self.dem.valueChanged.connect(self._dem_changed)
+        self.band = QgsRasterBandComboBox()
+        self.earlier = QgsCheckableComboBox()
+        self.earlier.setDefaultText(tr("(Not used)"))
+        self.earlier.setToolTip(tr("Difference = elevation raster − earlier raster, band 1"))
+        self.attrs = QCheckBox(tr("Keep original attributes"))
+        self.attrs.setChecked(True)
+        f.addRow(tr("Line layer"), self.line)
+        f.addRow(tr("Group by"), self.group)
+        f.addRow("", self.continuous)
+        f.addRow(tr("Join order"), self.order)
+        f.addRow(tr("Elevation raster"), self.dem)
+        f.addRow(tr("Elevation band"), self.band)
+        f.addRow(tr("Earlier rasters"), self.earlier)
+        f.addRow("", self.attrs)
         return w
 
-    # ----- project layer changes -----
-    def on_project_layers_changed(self, *args, **kwargs):
-        if not self.chkExtVec.isChecked():
-            self.on_line_layer_changed(self.cmbLine.currentLayer())
-        if not self.chkExtRas.isChecked():
-            self.on_raster_layer_changed(self.cmbRas.currentLayer())
+    def _kp_tab(self):
+        w, f = self._page()
+        self.step = QgsDoubleSpinBox()
+        self.step.setRange(0, 1e6)
+        self.step.setDecimals(3)
+        self.step.setSuffix(" m")
+        self.step.setSpecialValueText(tr("Vertices only"))
+        self.step.setClearValue(10.0)
+        self.step.setValue(10.0)
+        self.step.valueChanged.connect(lambda *_: self._sync())
+        self.vertices = QCheckBox(tr("Keep original vertices"))
+        self.vertices.setChecked(True)
+        self.vertices.toggled.connect(lambda *_: self._sync())
+        self.kp_start = QgsDoubleSpinBox()
+        self.kp_start.setRange(-1e8, 1e8)
+        self.kp_start.setDecimals(3)
+        self.kp_start.setSuffix(" m")
+        self.kp_start.setClearValue(0.0)
+        self.reverse = QCheckBox(tr("Reverse KP direction"))
+        self.restart = QCheckBox(tr("Restart KP at every part of a multipart line"))
+        self.align = QCheckBox(tr("Place interval nodes on round KP values"))
+        self.align.setChecked(True)
+        self.analysis = QCheckBox(tr("Add slope, turn angle and bend radius"))
+        self.window = QgsDoubleSpinBox()
+        self.window.setRange(0.01, 1e5)
+        self.window.setDecimals(2)
+        self.window.setSuffix(" m")
+        self.window.setClearValue(10.0)
+        self.window.setValue(10.0)
+        self.window.setToolTip(tr("Length on each side of a node for slope and bend radius (m)"))
+        self.analysis.toggled.connect(lambda *_: self._sync())
+        self.decimals = QgsSpinBox()
+        self.decimals.setRange(0, 6)
+        self.decimals.setClearValue(3)
+        self.decimals.setValue(3)
+        f.addRow(tr("Interval"), self.step)
+        f.addRow("", self.vertices)
+        f.addRow(tr("Start KP"), self.kp_start)
+        f.addRow("", self.reverse)
+        f.addRow("", self.restart)
+        f.addRow("", self.align)
+        f.addRow(tr("Decimal places"), self.decimals)
+        f.addRow("", self.analysis)
+        f.addRow(tr("Length each side"), self.window)
+        return w
 
-    # ----- vector layer change => update group dropdown -----
-    def on_line_layer_changed(self, layer):
-        self.cmbGroup.blockSignals(True)
-        self.cmbGroup.clear(); self.cmbGroup.addItem("(None)", "")
-        lyr = None
-        if self.chkExtVec.isChecked():
-            path = self.btnPickVec.property("path")
-            if path:
-                lyr = QgsVectorLayer(path, os.path.basename(path), "ogr")
-        else:
-            lyr = layer
-        if isinstance(lyr, QgsVectorLayer) and lyr.isValid():
-            for f in lyr.fields():
-                self.cmbGroup.addItem(f.name(), f.name())
-        self.cmbGroup.blockSignals(False)
+    def _output_tab(self):
+        w, f = self._page()
 
-    # ----- raster layer change => update band dropdown -----
-    def on_raster_layer_changed(self, layer):
-        self.cmbBand.blockSignals(True)
-        self.cmbBand.clear()
-        band_count = 0
-        rlyr = None
-        if self.chkExtRas.isChecked():
-            path = self.btnPickRas.property("path")
-            if path:
-                rlyr = QgsRasterLayer(path, os.path.basename(path))
+        def row(*items):
+            h = QHBoxLayout()
+            for i in items:
+                h.addWidget(i)
+            h.addStretch(1)
+            return h
+        self.out = QgsFileWidget()
+        self.out.setStorageMode(QgsFileWidget.StorageMode.GetDirectory)
+        self.out.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.load = QCheckBox(tr("Add nodes to the map with KP labels"))
+        self.gpkg = QCheckBox(tr("GeoPackage (all groups)"))
+        self.csv = QCheckBox(tr("CSV (one per group)"))
+        self.shp = QCheckBox(tr("Shapefile (one per group)"))
+        self.html, self.pdf, self.xlsx = QCheckBox("HTML"), QCheckBox("PDF"), QCheckBox("Excel")
+        for c in (self.load, self.gpkg, self.csv, self.html, self.xlsx):
+            c.setChecked(True)
+        for c in (self.html, self.pdf, self.xlsx):
+            c.toggled.connect(lambda *_: self._sync())
+        self.title, self.author = QLineEdit(), QLineEdit()
+        self.notes = QPlainTextEdit()
+        self.notes.setMaximumHeight(64)
+        self.notes.setTabChangesFocus(True)
+        self.lang = QComboBox()
+        self.lang.addItems([tr("Same as QGIS"), "中文", "English"])
+        self.node_table = QCheckBox(tr("Print the node table in HTML and PDF reports"))
+        f.addRow("", self.load)
+        f.addRow(tr("Output folder"), self.out)
+        f.addRow(tr("Data files"), self.gpkg)
+        f.addRow("", row(self.csv, self.shp))
+        f.addRow(tr("Report"), row(self.html, self.pdf, self.xlsx))
+        f.addRow(tr("Report title"), self.title)
+        f.addRow(tr("Prepared by"), self.author)
+        f.addRow(tr("Notes"), self.notes)
+        f.addRow(tr("Language"), self.lang)
+        f.addRow("", self.node_table)
+        return w
+
+    # ---- state -------------------------------------------------------
+    def _saved(self):
+        return {"continuous": self.continuous, "attrs": self.attrs, "step": self.step, "vertices": self.vertices,
+                "align": self.align, "decimals": self.decimals, "load": self.load, "gpkg": self.gpkg, "csv": self.csv,
+                "shp": self.shp, "html": self.html, "pdf": self.pdf, "xlsx": self.xlsx, "author": self.author,
+                "lang": self.lang, "analysis": self.analysis, "restart": self.restart, "window": self.window, "node_table": self.node_table, "out": self.out}
+    # Start KP, direction, title and notes belong to one job, so they are not remembered.
+
+    def _restore(self):
+        s = QgsSettings()
+        for key, w in self._saved().items():
+            if not s.contains(KEY + key):
+                continue
+            if isinstance(w, QCheckBox):
+                w.setChecked(s.value(KEY + key, type=bool))
+            elif isinstance(w, QgsDoubleSpinBox):
+                w.setValue(s.value(KEY + key, type=float))
+            elif isinstance(w, QgsSpinBox):
+                w.setValue(s.value(KEY + key, type=int))
+            elif isinstance(w, QComboBox):
+                w.setCurrentIndex(s.value(KEY + key, type=int))
+            elif isinstance(w, QgsFileWidget):
+                w.setFilePath(s.value(KEY + key, type=str))
+            else:
+                w.setText(s.value(KEY + key, type=str))
+
+    def _save(self):
+        s = QgsSettings()
+        for key, w in self._saved().items():
+            s.setValue(KEY + key, w.isChecked() if isinstance(w, QCheckBox) else w.value() if hasattr(w, "value")
+                       else w.currentIndex() if isinstance(w, QComboBox) else w.filePath() if isinstance(w, QgsFileWidget) else w.text())
+
+    def _line_layer(self):
+        layer = self.line.currentLayer()
+        value = self.line.value()
+        if layer is None and isinstance(value, str) and value:
+            layer = QgsVectorLayer(value, os.path.splitext(os.path.basename(value.split("|")[0]))[0], "ogr")
+        ok = isinstance(layer, QgsVectorLayer) and layer.isValid() and is_line(layer.geometryType())
+        return layer if ok else None
+
+    def _line_changed(self, *_):
+        layer = self._line_layer()
+        self._layer = layer  # keeps an external file's layer alive for the field lists
+        self.group.setLayer(layer)
+        self.order.setLayer(layer)
+        self._measured = None
+        if layer is not None and 0 <= layer.featureCount() <= 20000:
+            value = self.line.value()
+            selected = isinstance(value, QgsProcessingFeatureSourceDefinition) and value.selectedFeaturesOnly
+            n = length = verts = 0
+            for f in (layer.getSelectedFeatures() if selected else layer.getFeatures()):
+                g = f.geometry()
+                if not g.isNull():
+                    n, length, verts = n + 1, length + g.length(), verts + g.constGet().nCoordinates()
+            self._measured = (n, length, verts)
+        self._sync()
+
+    def _dem_changed(self, *_):
+        self.band.setLayer(self.dem.currentLayer())
+        self.band.setEnabled(self.dem.currentLayer() is not None)
+        self.earlier.setEnabled(bool(self.dem.value()))
+
+    def showEvent(self, e):
+        """The list of earlier rasters follows the project each time the window opens."""
+        self.refresh_rasters()
+        super().showEvent(e)
+
+    def refresh_rasters(self):
+        checked = set(self.earlier.checkedItemsData())
+        self.earlier.clear()
+        for lyr in QgsProject.instance().mapLayers().values():
+            if isinstance(lyr, QgsRasterLayer) and lyr.providerType() == "gdal":
+                self.earlier.addItemWithCheckState(lyr.name(), Qt.CheckState.Checked if lyr.id() in checked else Qt.CheckState.Unchecked, lyr.id())
+
+    def _sync(self):
+        if not hasattr(self, "btn_run"):
+            return
+        grouped = bool(self.group.currentField())
+        self.continuous.setEnabled(grouped)
+        self.order.setEnabled(grouped and self.continuous.isChecked())
+        self.restart.setEnabled(not (grouped and self.continuous.isChecked()))
+        self.vertices.setEnabled(self.step.value() > 0)
+        self.align.setEnabled(self.step.value() > 0)
+        self.window.setEnabled(self.analysis.isChecked())
+        paged = self.html.isChecked() or self.pdf.isChecked()
+        for w in (self.title, self.author, self.notes, self.lang):
+            w.setEnabled(paged or self.xlsx.isChecked())
+        self.node_table.setEnabled(paged)
+        if self.task is not None:
+            return
+        if self._line_layer() is None:
+            self.status.setText(tr("Select a line layer to see an estimate."))
+        elif self._measured:
+            n, length, verts = self._measured
+            step = self.step.value()
+            nodes = (length / step + n if step > 0 else 0) + (verts if step <= 0 or self.vertices.isChecked() else n)
+            self.status.setText(tr("{lines:,} lines, {km:,.3f} km, about {nodes:,} nodes", lines=n, km=length / 1000, nodes=int(nodes)))
         else:
-            rlyr = layer
-        if isinstance(rlyr, QgsRasterLayer) and rlyr.isValid():
+            self.status.setText("")
+
+    # ---- run ---------------------------------------------------------
+    def parameters(self):
+        """Algorithm parameters, or an error text."""
+        layer = self._line_layer()
+        if layer is None:
+            return tr("Select a line layer.")
+        files = [i for i, c in ((CSV, self.csv), (SHP, self.shp)) if c.isChecked()]
+        reports = [i for i, c in ((HTML, self.html), (PDF, self.pdf), (XLSX, self.xlsx)) if c.isChecked()]
+        to_disk = bool(files or reports or self.gpkg.isChecked())
+        if not to_disk and not self.load.isChecked():
+            return tr("Select at least one output.")
+        out = self.out.filePath().strip()
+        if to_disk and not out:
+            return tr("Select an output folder.")
+        step = self.step.value()
+        label = "verts" if step <= 0 else f"{step:g}m"
+        name = safe_filename(layer.name())
+        folder = None
+        if to_disk:  # one new folder per run, so earlier results are never overwritten
+            base = os.path.join(out, f"{name}_{label}_{datetime.datetime.now():%Y%m%d-%H%M%S}")
+            folder, n = base, 2
+            while os.path.exists(folder):
+                folder, n = f"{base}_{n}", n + 1
+        sink = os.path.join(folder, f"{name}_{label}_nodes.gpkg") if self.gpkg.isChecked() else "TEMPORARY_OUTPUT" if self.load.isChecked() else None
+        grouped = self.group.currentField()
+        return {Alg.INPUT: self.line.value(), Alg.GROUP: grouped or None, Alg.CONTINUOUS: bool(grouped) and self.continuous.isChecked(),
+                Alg.ORDER: (self.order.currentField() or None) if grouped and self.continuous.isChecked() else None,
+                Alg.STEP: step, Alg.VERTICES: self.vertices.isChecked(), Alg.KP_START: self.kp_start.value(),
+                Alg.REVERSE: self.reverse.isChecked(),
+                Alg.RESTART: self.restart.isEnabled() and self.restart.isChecked(), Alg.ALIGN: self.align.isChecked(), Alg.DEM: self.dem.value() or None,
+                Alg.BAND: max(1, self.band.currentBand()), Alg.ATTRS: self.attrs.isChecked(), Alg.DECIMALS: self.decimals.value(),
+                Alg.OUTPUT: sink, Alg.FOLDER: folder, Alg.FILES: files, Alg.REPORTS: reports, Alg.PREFIX: name,
+                Alg.TITLE: self.title.text().strip(), Alg.AUTHOR: self.author.text().strip(), Alg.NOTES: self.notes.toPlainText().strip(),
+                Alg.EARLIER: [i for i in self.earlier.checkedItemsData() if QgsProject.instance().mapLayer(i)] if self.dem.value() else [],
+                Alg.ANALYSIS: self.analysis.isChecked(), Alg.WINDOW: self.window.value(), Alg.LANG: self.lang.currentIndex(), Alg.NODE_TABLE: self.node_table.isChecked()}
+
+    def _run_or_cancel(self):
+        if self.task is not None:
+            self.feedback.cancel()
+            self.btn_run.setEnabled(False)
+            return
+        params = self.parameters()
+        if isinstance(params, str):
+            QMessageBox.warning(self, self.windowTitle(), params)
+            return
+        self.start(params)
+
+    def start(self, params):
+        self._save()
+        self.log.clear()
+        self.folder = params[Alg.FOLDER] or ""
+        self.context = QgsProcessingContext()
+        self.context.setProject(QgsProject.instance())
+        self.feedback = _Feedback()
+        self.context.setFeedback(self.feedback)
+        self.feedback.message.connect(lambda text, _: self.log.appendPlainText(text))
+        self.feedback.progressChanged.connect(lambda v: self.progress.setValue(int(v)))
+        alg = self.alg.create()
+        ok, msg = alg.checkParameterValues(params, self.context)
+        if not ok:
+            self.feedback = None
+            QMessageBox.warning(self, self.windowTitle(), msg)
+            return
+        if self.folder:
             try:
-                band_count = rlyr.bandCount()
-            except Exception:
-                band_count = 1
-        if band_count <= 0:
-            band_count = 1
-        for b in range(1, band_count+1):
-            self.cmbBand.addItem(str(b), b)
-        self.cmbBand.blockSignals(False)
-
-    # ----- toggle external/project inputs -----
-    def on_toggle_ext_vec(self, on):
-        self.btnPickVec.setEnabled(on)
-        self.cmbLine.setEnabled(not on)
-        self.on_line_layer_changed(self.cmbLine.currentLayer())
-
-    def on_toggle_ext_ras(self, on):
-        self.btnPickRas.setEnabled(on)
-        self.cmbRas.setEnabled(not on)
-        self.on_raster_layer_changed(self.cmbRas.currentLayer())
-
-    # ----- pick files -----
-    def pick_vec(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select vector file", "",
-            "Vector files (*.gpkg *.shp *.geojson *.json *.gml *.dxf);;All files (*)")
-        if path:
-            self.btnPickVec.setProperty("path", path)
-            self.btnPickVec.setText(os.path.basename(path))
-            self.on_line_layer_changed(self.cmbLine.currentLayer())
-
-    def pick_ras(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select raster file", "",
-            "Raster files (*.tif *.tiff *.img);;All files (*)")
-        if path:
-            self.btnPickRas.setProperty("path", path)
-            self.btnPickRas.setText(os.path.basename(path))
-            self.on_raster_layer_changed(self.cmbRas.currentLayer())
-
-    def pick_out(self):
-        path = QFileDialog.getExistingDirectory(self, "Select output folder", "")
-        if path:
-            self.txtOut.setText(path)
-
-    # ----- load layers according to selection -----
-    def _load_vector(self):
-        if self.chkExtVec.isChecked():
-            path = self.btnPickVec.property("path")
-            if not path: return None
-            v = QgsVectorLayer(path, os.path.basename(path), "ogr")
-            return v if (v and v.isValid() and v.geometryType()==QgsWkbTypes.LineGeometry) else None
-        else:
-            lyr = self.cmbLine.currentLayer()
-            return lyr if (isinstance(lyr, QgsVectorLayer) and lyr.geometryType()==QgsWkbTypes.LineGeometry) else None
-
-    def _load_raster(self):
-        if self.chkExtRas.isChecked():
-            path = self.btnPickRas.property("path")
-            if not path: return None
-            r = QgsRasterLayer(path, os.path.basename(path))
-            return r if (r and r.isValid()) else None
-        else:
-            lyr = self.cmbRas.currentLayer()
-            return lyr if isinstance(lyr, QgsRasterLayer) else None
-
-    # ----- run with new 3D rules -----
-    def run_now(self):
-        vlyr = self._load_vector()
-        if not vlyr or vlyr.geometryType() != QgsWkbTypes.LineGeometry:
-            QMessageBox.critical(self, "Error", "Please select a valid LINE vector layer (project or external).")
-            return
-
-        out_dir = self.txtOut.text().strip()
-        if not out_dir:
-            QMessageBox.critical(self, "Error", "Please select an output folder.")
-            return
-
-        dist_txt = self.txtDist.text().strip()
-        if dist_txt == "":
-            distance = 0.0
-            keep_vertices = True   # vertices only
-            dist_label = "verts"
-        else:
-            try:
-                distance = float(dist_txt)
-            except:
-                QMessageBox.critical(self, "Error", "Distance must be a number or left blank.")
+                os.makedirs(self.folder)
+            except OSError as e:
+                QMessageBox.critical(self, self.windowTitle(), tr("Could not write {path}: {error}", path=self.folder, error=e))
                 return
-            if distance < 0:
-                QMessageBox.critical(self, "Error", "Distance must be >= 0.")
-                return
-            keep_vertices = self.chkKeepVerts.isChecked()
-            dist_label = (str(int(distance)) if abs(distance - int(distance)) < 1e-9 else str(distance))
+        self._load = self.load.isChecked()
+        self._name = f"{self._line_layer().name()} KP"
+        self.btn_run.setText(tr("Cancel"))
+        self.btn_open.setVisible(False)
+        self.tabs.setEnabled(False)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.status.setText(tr("Running…"))
+        self.task = QgsProcessingAlgRunnerTask(alg, params, self.context, self.feedback)
+        self.task.executed.connect(self._finished)
+        QgsApplication.taskManager().addTask(self.task)
 
-        preserve_attrs = self.chkPreserveAttrs.isChecked()
-        write_shp = self.chkWriteSHP.isChecked()
-        group_field = self.cmbGroup.currentData() or None
-
-        crs = vlyr.crs()
-        if CRSGuard.is_geographic(crs) or CRSGuard.map_units_not_meters(crs):
-            QMessageBox.critical(self, "Error", "Input layer must be projected in meters (not geographic).")
+    def _finished(self, ok, results):
+        cancelled = self.feedback.isCanceled()
+        self.task = None
+        self.tabs.setEnabled(True)
+        self.btn_run.setText(tr("Run"))
+        self.btn_run.setEnabled(True)
+        self.progress.setVisible(False)
+        if not ok:
+            if self.folder and os.path.isdir(self.folder) and not os.listdir(self.folder):
+                os.rmdir(self.folder)
+            text = tr("Cancelled") if cancelled else tr("The run failed. See the Log tab.")
+            if self.folder and os.path.isdir(self.folder):
+                text += "\n" + tr("Files written before it stopped are incomplete results: {folder}", folder=self.folder)
+                self.btn_open.setVisible(True)
+            self.status.setText(text)
+            if not cancelled:
+                self.tabs.setCurrentWidget(self.log)
+                self._notify(text, Qgis.MessageLevel.Critical)
             return
+        if self._load and results.get(Alg.OUTPUT):
+            layer = self.context.takeResultLayer(results[Alg.OUTPUT]) or QgsVectorLayer(results[Alg.OUTPUT], self._name, "ogr")
+            layer.setName(self._name)
+            style_nodes(layer)
+            QgsProject.instance().addMapLayer(layer)
+        self.btn_open.setVisible(bool(self.folder))
+        nodes, warned = results["NODE_COUNT"], results["WARNING_COUNT"]
+        text = tr("Finished. {nodes:,} nodes in {folder}", nodes=nodes, folder=os.path.basename(self.folder)) if self.folder \
+            else tr("Finished. {nodes:,} nodes added to the map.", nodes=nodes)
+        if warned:
+            text += "\n" + tr("Finished with {n} warning(s). See the Log tab.", n=warned)
+        self.status.setText(text)
+        self._notify(text.replace("\n", " "), Qgis.MessageLevel.Warning if warned else Qgis.MessageLevel.Success)
 
-        rlyr = self._load_raster()
-        band = int(self.cmbBand.currentData() or 1)
-        if rlyr:
-            if CRSGuard.is_geographic(rlyr.crs()) or CRSGuard.map_units_not_meters(rlyr.crs()):
-                QMessageBox.critical(self, "Error", "Elevation raster must be projected in meters.")
-                return
+    def _notify(self, text, level):
+        if self.bar is not None:
+            self.bar.pushMessage(tr("Line Node Processor"), text, level, 8)
 
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-            from qgis.core import QgsCoordinateTransform, QgsProject
-            xform_to_wgs84 = QgsCoordinateTransform(crs, WGS84, QgsProject.instance())
-            xform_to_raster = None
-            if rlyr and rlyr.crs() != crs:
-                xform_to_raster = QgsCoordinateTransform(crs, rlyr.crs(), QgsProject.instance())
-
-            elev_sampler = ElevationSampler(rlyr, xform_to_raster, band=band)
-            sampler = GeometrySampler(distance, keep_vertices)
-            assembler = AttributeAssembler(xform_to_wgs84, preserve_attrs)
-            exporter = Exporter(out_dir, write_shp)
-
-            from collections import defaultdict
-            group_rows = defaultdict(list)
-            group_pts  = defaultdict(list)
-
-            def round_policy(val):
-                return round_by_distance(val, distance)
-
-            has_dem = bool(rlyr)
-
-            total = vlyr.featureCount() or 0
-            req = QgsFeatureRequest()
-            for i, feat in enumerate(vlyr.getFeatures(req)):
-                if i % 50 == 0:
-                    self.iface.mainWindow().statusBar().showMessage(f"Processing {i}/{total}…")
-
-                geom = feat.geometry()
-                if not geom or geom.isEmpty():
-                    continue
-                if vlyr.wkbType() and vlyr.geometryType() != QgsWkbTypes.LineGeometry:
-                    continue
-
-                if group_field and group_field in feat.fields().names():
-                    gval = str(feat[group_field])
-                else:
-                    gval = f"feat_{feat.id()}"
-                safe = sanitize_name(gval)
-
-                parts = [geom] if not geom.isMultipart() else [QgsGeometry(p.clone()) for p in geom.constParts()]
-                for part in parts:
-                    # sample points with KP (lineLocatePoint)
-                    samples = sampler.sample_geometry_with_kp(part)
-
-                    prev_xy = None
-                    prev_elev = None
-                    total_3d = 0.0 if has_dem else None
-
-                    for xy, kp in samples:
-                        elev = elev_sampler.sample(xy) if has_dem else None
-
-                        d2d = None; d3d = None
-                        if prev_xy is not None:
-                            dx = xy.x() - prev_xy.x()
-                            dy = xy.y() - prev_xy.y()
-                            d2d = (dx*dx + dy*dy) ** 0.5
-
-                            if has_dem:
-                                # 若任一端 elevation 缺值 ⇒ 用 2D 代替該段 3D；否則真 3D
-                                if (prev_elev is None) or (elev is None):
-                                    d3d = d2d
-                                else:
-                                    dz = elev - prev_elev
-                                    d3d = (d2d*d2d + dz*dz) ** 0.5
-
-                        az = Azimuth.compute(prev_xy, xy)
-
-                        d2d_r = round_policy(d2d) if d2d is not None else None
-                        d3d_r = round_policy(d3d) if d3d is not None else None
-
-                        # 保障 3D >= 2D
-                        if has_dem and d2d_r is not None and d3d_r is not None and d3d_r < d2d_r:
-                            d3d_r = d2d_r
-
-                        # 累積 3D：只有 DEM 時才累積；缺值段已等同 2D
-                        if has_dem and d3d_r is not None:
-                            total_3d = (total_3d or 0.0) + d3d_r
-
-                        row = assembler.assemble_row(
-                            xy=xy,
-                            elev=elev if has_dem else None,
-                            d2d=d2d_r,
-                            d3d=d3d_r if has_dem else None,
-                            azimuth=az,
-                            kp=round_policy(kp) if kp is not None else None,
-                            total3d=round_policy(total_3d) if (has_dem and total_3d) else None,
-                            feature=feat, group_field=group_field, group_value=gval
-                        )
-                        group_rows[safe].append(row)
-                        group_pts[safe].append((xy, row))
-
-                        prev_xy = xy
-                        prev_elev = elev if has_dem else None
-
-            # write outputs
-            for g, rows in group_rows.items():
-                exporter.write_csv(g, rows, dist_label)
-                exporter.write_point_shp(g, group_pts[g], rows, crs, dist_label)
-
-            QMessageBox.information(self, "Done", f"Export finished to:\n{out_dir}")
-
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Processing failed:\n{e}")
+    def shutdown(self):
+        """Called when the plugin is unloaded."""
+        if self.task is not None:
+            self.task.executed.disconnect(self._finished)
+            self.feedback.cancel()
+            self.task.waitForFinished(10000)
+            self.task = None
