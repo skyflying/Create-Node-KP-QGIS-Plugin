@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=KP (chainage) tools for lines: nodes with 2D/3D length and elevation, KP and DCC lookup, cutting by KP range, live KP on the map, elevation profile and HTML, PDF or Excel reports.
 about=Samples points along line layers at a fixed interval and/or at the original vertices. Calculates KP, grid azimuth, 2D and 3D length and elevation from a raster. Writes GeoPackage, CSV and Shapefile, plus HTML, PDF and Excel reports with a summary, data checks, elevation profile and plan view. Also converts KP to points and points to KP and DCC, cuts lines by KP range, compares elevation rasters of different dates, calculates slope, turn angle and bend radius, and shows KP on the map linked to an interactive profile. All calculations are available in Processing. Interface in English and Traditional Chinese.
-version=2.0
+version=2.0.1
 author=Mingyi Hsu
 email=skyflying07@gmail.com
 category=Analysis
@@ -17,22 +17,15 @@ experimental=False
 deprecated=False
 tags=line,sampling,elevation,node,KP,chainage,vertices,report,profile
 license=GPL-3.0-or-later
-changelog=2.0
-    Please note: results differ from 1.0.1
-    * 3D length is no longer rounded segment by segment, which lost length at intervals of 10 m or more.
-    * KP is measured along the line, so self-crossing and closed routes are now correct.
-    * Distance is the along-line length and adds up to KP.
-    * Multipart lines: KP runs through all parts. Turn on "Restart KP at every part of a multipart line" for the 1.0.1 behaviour.
-    * File names keep Chinese and other scripts, so different groups are no longer merged into one file.
-    New
-    * HTML, PDF and Excel reports in English or Traditional Chinese.
-    * KP to points, points to KP and DCC, and cutting lines by KP range.
-    * KP panel: live KP on the map, linked to an interactive elevation profile.
-    * Comparison of elevation rasters from different dates, slope, turn angle and bend radius.
-    * Start KP, reversed direction, continuous KP through a group, nodes on round KP values.
-    * GeoPackage output, Processing algorithms, background runs, Traditional Chinese interface.
-    Fixed
-    * Shapefile number columns were written as text.
-    * An elevation raster could not be left out when the project contained any raster.
-    * Failed Shapefile writes were reported as finished.
-    Works on QGIS 3.28 or later, including QGIS 4.
+changelog=2.0.1
+    * Fixed: a false alarm in the plugin site's security scan. Results are the same as in 2.0.
+    2.0
+    * Results differ from 1.0.1: 3D length, KP, Distance and file names were corrected. Recalculate earlier results before comparing them. See CHANGELOG.md.
+    * Changed: multipart lines now have one continuous KP. Turn on "Restart KP at every part of a multipart line" for the 1.0.1 behaviour.
+    * New: HTML, PDF and Excel reports in English or Traditional Chinese.
+    * New: KP to points; points to KP and DCC; cutting lines by KP range.
+    * New: KP panel with live KP on the map and an interactive elevation profile.
+    * New: comparison of elevation rasters from different dates, slope, turn angle and bend radius.
+    * New: start KP, reversed KP, continuous KP through a group, GeoPackage output and Processing algorithms.
+    * Fixed: Shapefile number columns were written as text; the elevation raster can now be left out; failed Shapefile writes are now reported.
+    * Works on QGIS 3.28 or later, including QGIS 4. Interface in English and Traditional Chinese.
