@@ -79,6 +79,7 @@ class KpPanel(QgsDockWidget):
         self.start.setSuffix(" m")
         self.start.setClearValue(0.0)
         self.reverse = QCheckBox(tr("Reverse KP direction"))
+        self.restart = QCheckBox(tr("Restart KP at every part of a multipart line"))
         self.dem = QgsMapLayerComboBox()
         self.dem.setFilters(QgsMapLayerProxyModel.Filter.RasterLayer)
         self.dem.setAllowEmptyLayer(True)
@@ -91,6 +92,7 @@ class KpPanel(QgsDockWidget):
         f.addRow(tr("Join order"), self.order)
         f.addRow(tr("Start KP"), self.start)
         f.addRow("", self.reverse)
+        f.addRow("", self.restart)
         f.addRow(tr("Elevation raster"), self.dem)
         f.addRow(tr("Earlier rasters"), self.earlier)
 
@@ -135,7 +137,7 @@ class KpPanel(QgsDockWidget):
         self.layer.layerChanged.connect(self._layer_changed)
         self.group.fieldChanged.connect(self._later)
         self.order.fieldChanged.connect(self._later)
-        for c in (self.continuous, self.reverse):
+        for c in (self.continuous, self.reverse, self.restart):
             c.toggled.connect(self._later)
         self.start.valueChanged.connect(self._later)
         self.dem.layerChanged.connect(lambda *_: self._sample_route())
@@ -185,6 +187,7 @@ class KpPanel(QgsDockWidget):
         grouped = bool(self.group.currentField())
         self.continuous.setEnabled(grouped)
         self.order.setEnabled(grouped and self.continuous.isChecked())
+        self.restart.setEnabled(not (grouped and self.continuous.isChecked()))
         if layer is None:
             problem = tr("Select a line layer.")
         elif not is_metric(layer.crs()):
@@ -195,7 +198,8 @@ class KpPanel(QgsDockWidget):
             try:
                 order = self.order.currentField() if self.order.isEnabled() else ""
                 lines, _ = read_lines(layer, self.group.currentField(), order, False)
-                self.routes = build_routes(lines, self.group.currentField(), grouped and self.continuous.isChecked(), order, self.start.value(), self.reverse.isChecked())
+                self.routes = build_routes(lines, self.group.currentField(), grouped and self.continuous.isChecked(), order, self.start.value(), self.reverse.isChecked(),
+                                           self.restart.isEnabled() and self.restart.isChecked())
                 self.crs = layer.crs()
                 problem = "" if self.routes else tr("No usable line was found in the input.")
             except QgsProcessingException as e:

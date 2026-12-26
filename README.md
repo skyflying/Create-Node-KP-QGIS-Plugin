@@ -26,6 +26,7 @@ The line layer must use a projected coordinate system in metres. The elevation r
 | Interval | Distance between nodes; 0 keeps only the original vertices |
 | Group by | One CSV/Shapefile per value; without it, one per line |
 | KP runs continuously through each group | Joins the lines of a group in layer order or by the order field. Gaps are reported, not counted |
+| Restart KP at every part | Each part of a multipart line gets its own KP from the start KP, and a `Part_No` column. Not available together with continuous KP |
 | Start KP / Reverse | KP of the first node, and which end KP starts from |
 | Round KP values | With start KP 123.4 and interval 100, nodes fall at 200, 300, … |
 

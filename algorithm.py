@@ -39,6 +39,7 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
     PREFIX, TITLE, AUTHOR, NOTES = "PREFIX", "REPORT_TITLE", "REPORT_AUTHOR", "REPORT_NOTES"
     LANG, NODE_TABLE = "REPORT_LANGUAGE", "REPORT_NODE_TABLE"
     EARLIER, ANALYSIS, WINDOW = "EARLIER_RASTERS", "ANALYSIS", "ANALYSIS_LENGTH"
+    RESTART = "RESTART_PARTS"
 
     def createInstance(self):
         return CreateNodesAlgorithm()
@@ -73,6 +74,7 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
         add(QgsProcessingParameterField(self.GROUP, tr("Group field"), parentLayerParameterName=self.INPUT, optional=True))
         add(QgsProcessingParameterBoolean(self.CONTINUOUS, tr("KP runs continuously through each group"), False))
         add(QgsProcessingParameterField(self.ORDER, tr("Order field for joining lines in a group"), parentLayerParameterName=self.INPUT, optional=True), True)
+        add(QgsProcessingParameterBoolean(self.RESTART, tr("Restart KP at every part of a multipart line"), False))
         add(num(self.STEP, tr("Interval (m), 0 = original vertices only"), num.Double, 10.0, minValue=0.0))
         add(QgsProcessingParameterBoolean(self.VERTICES, tr("Keep original vertices"), True))
         add(num(self.KP_START, tr("Start KP (m)"), num.Double, 0.0))
@@ -102,6 +104,9 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
         ok, msg = super().checkParameterValues(parameters, context)
         if not ok:
             return ok, msg
+        if self.parameterAsString(parameters, self.GROUP, context) and self.parameterAsBool(parameters, self.CONTINUOUS, context) \
+                and self.parameterAsBool(parameters, self.RESTART, context):
+            return False, tr("KP cannot both run continuously through a group and restart at every part. Choose one.")
         if (self.parameterAsEnums(parameters, self.FILES, context) or self.parameterAsEnums(parameters, self.REPORTS, context)) \
                 and not self.parameterAsString(parameters, self.FOLDER, context):
             return False, tr("Choose an output folder to write files or reports.")
@@ -146,6 +151,7 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
         group_field = self.parameterAsString(parameters, self.GROUP, context)
         order_field = self.parameterAsString(parameters, self.ORDER, context)
         continuous = bool(group_field) and self.parameterAsBool(parameters, self.CONTINUOUS, context)
+        restart = self.parameterAsBool(parameters, self.RESTART, context)
         step = self.parameterAsDouble(parameters, self.STEP, context)
         keep = self.parameterAsBool(parameters, self.VERTICES, context) or step <= 0
         kp_start = self.parameterAsDouble(parameters, self.KP_START, context)
@@ -169,12 +175,12 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
         if not lines:
             raise QgsProcessingException(tr("No usable line was found in the input."))
 
-        routes = build_routes(lines, group_field, continuous, order_field, kp_start, reverse)
+        routes = build_routes(lines, group_field, continuous, order_field, kp_start, reverse, restart)
         expected = sum(r.estimate_nodes(step, keep) for _, _, r in routes)
         if expected > NODE_LIMIT:
             raise QgsProcessingException(tr("This would create about {n:,} nodes (limit {limit:,}). Use a larger interval.", n=expected, limit=NODE_LIMIT))
 
-        fields, attr_index = self._fields(source.fields(), group_field, keep_attrs, analysis, bool(self._raster), [x.name for x in self._earlier])
+        fields, attr_index = self._fields(source.fields(), group_field, keep_attrs, analysis, bool(self._raster), [x.name for x in self._earlier], restart)
         columns = [f.name() for f in fields]
         sink, dest = self.parameterAsSink(parameters, self.OUTPUT, context, fields, QgsWkbTypes.Point, crs)
         if parameters.get(self.OUTPUT) is not None and sink is None:
@@ -234,6 +240,8 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
                     base = [lon, lat, r(n.x), r(n.y), r(n.elev), r(n.distance), r(n.length3d),
                             None if n.azimuth is None else round(n.azimuth, 3) % 360.0, r(n.kp), r(n.total3d),
                             gval, format_kp(n.kp), n.kind, line.fid]
+                    if restart:
+                        base.append(route.part_no)
                     if analysis:
                         if self._raster:
                             base.append(None if n.slope is None else round(n.slope, 3) + 0.0)
@@ -298,6 +306,7 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
             settings = [(rtr("Input layer"), source_name), (rtr("Coordinate system"), f"{crs.authid()} {crs.description()}".strip()),
                         (rtr("Interval (m)"), rtr("original vertices only") if step <= 0 else f"{step:g}"), (rtr("Keep original vertices"), yn(keep)),
                         (rtr("Group field"), group_field or rtr("None")), (rtr("KP runs continuously through each group"), yn(continuous)),
+                        (rtr("Restart KP at every part of a multipart line"), yn(restart)),
                         (rtr("Start KP (m)"), f"{kp_start:g}" if abs(kp_start) < 1e5 else f"{kp_start:.3f}"), (rtr("Reverse KP direction"), yn(reverse)),
                         (rtr("Place interval nodes on round KP values"), yn(align)),
                         (rtr("Elevation raster"), f'{self._raster.name} ({self._raster.crs.authid()}, {rtr("Band")} {self._raster.band})' if self._raster else rtr("None"))]
@@ -306,7 +315,7 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
             if analysis:
                 settings.append((rtr("Length on each side of a node for slope and bend radius (m)"), f"{window:g}"))
             if continuous:
-                settings.insert(6, (rtr("Order field for joining lines in a group"), order_field or rtr("None")))
+                settings.insert(7, (rtr("Order field for joining lines in a group"), order_field or rtr("None")))
             data = ReportData(title, self.parameterAsString(parameters, self.AUTHOR, context), self.parameterAsString(parameters, self.NOTES, context),
                               datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), f"Line Node Processor {plugin_version()} / QGIS {Qgis.QGIS_VERSION.split('-')[0]}",
                               settings, report_routes, report_warnings, bool(self._raster), dec, node_table)
@@ -346,12 +355,14 @@ class CreateNodesAlgorithm(QgsProcessingAlgorithm):
         return result
 
     @staticmethod
-    def _fields(src, group_field, keep_attrs, analysis=False, has_raster=False, earlier=()):
+    def _fields(src, group_field, keep_attrs, analysis=False, has_raster=False, earlier=(), restart=False):
         names = UniqueNames(["fid", "geom", "geometry", "ogc_fid"])  # reserved by GeoPackage
         fields = QgsFields()
         for n in ("Longitude", "Latitude", "Easting", "Northing", "Elevation", "Distance", "Length_3D", "Azimuth", "KP", "Total_3D_Length"):
             fields.append(field(names.take(n), DOUBLE))
         later = [("KP_Text", STRING), ("Node_Type", STRING), ("Line_ID", LONGLONG)]
+        if restart:
+            later.append(("Part_No", LONGLONG))
         if analysis:
             later += ([("Slope_Deg", DOUBLE)] if has_raster else []) + [("Turn_Deg", DOUBLE), ("Bend_R", DOUBLE)]
         for n in earlier:

@@ -37,8 +37,12 @@ def read_lines(source, group_field, order_field, keep_attrs, cancelled=lambda: F
     return lines, skipped
 
 
-def build_routes(lines, group_field, continuous, order_field, kp_start, reverse):
-    """[(group name, route name, Route)] in order of first appearance."""
+def build_routes(lines, group_field, continuous, order_field, kp_start, reverse, restart_parts=False):
+    """[(group name, route name, Route)] in order of first appearance.
+
+    restart_parts makes every part of a multipart line a route of its own (route.part_no = 1, 2, ...).
+    It does not apply to continuous groups.
+    """
     def gname(ln):
         if not group_field:
             return f"feat_{ln.fid}"
@@ -59,5 +63,12 @@ def build_routes(lines, group_field, continuous, order_field, kp_start, reverse)
             out.append((name, name, route(members)))
         else:
             for ln in members:
-                out.append((name, name if len(members) == 1 else f"{name} (ID {ln.fid})", route([ln])))
+                label = name if len(members) == 1 else f"{name} (ID {ln.fid})"
+                if not restart_parts:
+                    out.append((name, label, route([ln])))
+                    continue
+                for i, part in enumerate(ln.parts, 1):
+                    r = Route([(ln, part)], kp_start, reverse)
+                    r.part_no = i
+                    out.append((name, label if len(ln.parts) == 1 else f"{label} #{i}", r))
     return out

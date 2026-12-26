@@ -87,6 +87,7 @@ class Route:
         self._ends = [chain[-1] for _, _, chain in self.parts]
         self._limits = self._stretches()
         self._chunks = None
+        self.part_no = None  # set when a part of a multipart line is a route of its own
 
     # ---- position <-> KP ----------------------------------------------
     def _part_at(self, s, after=False):

@@ -150,6 +150,31 @@ class TestAlgorithm(Base):
         res, ok = self.run_alg(v, STEP=25, GROUP="name", CONTINUOUS=True)
         self.assertEqual(len(self.fb.warnings), 1)  # wrong order leaves a gap
 
+    def test_restart_at_every_part(self):
+        v = QgsVectorLayer("MultiLineString?crs=EPSG:3826&field=name:string", "m", "memory")
+        f = QgsFeature(v.fields())
+        f.setAttributes(["M"])
+        f.setGeometry(QgsGeometry.fromWkt(f"MultiLineString(({X0} {Y0},{X0 + 100} {Y0}),({X0 + 200} {Y0},{X0 + 280} {Y0}))"))
+        v.dataProvider().addFeatures([f])
+        QgsProject.instance().addMapLayer(v)
+        res, ok = self.run_alg(v, STEP=50, GROUP="name", RESTART=True, KP_START=10, ALIGN=False, FOLDER=self.dir, FILES=[0], REPORTS=[0, 1, 2])
+        out = self.out(res)
+        self.assertEqual([(x["Part_No"], x["KP"]) for x in out], [(1, 10), (1, 60), (1, 110), (2, 10), (2, 60), (2, 90)])
+        self.assertEqual(self.fb.warnings, [])
+        self.assertEqual(len(glob.glob(self.dir + "/*.csv")), 1)
+        res, ok = self.run_alg(v, STEP=50, GROUP="name")
+        out = self.out(res)
+        self.assertEqual(out[-1]["KP"], 180)
+        self.assertNotIn("Part_No", out[0].fields().names())
+        self.assertEqual(len(self.fb.warnings), 1)
+        ok, _ = Alg().create().checkParameterValues({Alg.INPUT: v, Alg.OUTPUT: "TEMPORARY_OUTPUT", Alg.GROUP: "name", Alg.CONTINUOUS: True, Alg.RESTART: True}, self.ctx)
+        self.assertFalse(ok)
+        from line_node_processor.lookup import KpToPointsAlgorithm
+        c = QgsProcessingContext()
+        c.setProject(QgsProject.instance())
+        res, ok = KpToPointsAlgorithm().create().run({"ROUTES": v, "GROUP_FIELD": "name", "RESTART_PARTS": True, "KP_TEXT": "0+030", "OUTPUT": "TEMPORARY_OUTPUT"}, c, Feedback())
+        self.assertEqual([x["Route"] for x in c.takeResultLayer(res["OUTPUT"]).getFeatures()], ["M #1", "M #2"])
+
     def test_missing_elevation_and_geographic_dem(self):
         v = lines([("A", 1, [(0, 0), (1000, 0)])])
         res, ok = self.run_alg(v, STEP=10, DEM=dem(self.dir + "/h.tif", hole=True))

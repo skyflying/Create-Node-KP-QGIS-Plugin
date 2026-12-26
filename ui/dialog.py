@@ -143,6 +143,7 @@ class LineNodeProcessorDialog(QDialog):
         self.kp_start.setSuffix(" m")
         self.kp_start.setClearValue(0.0)
         self.reverse = QCheckBox(tr("Reverse KP direction"))
+        self.restart = QCheckBox(tr("Restart KP at every part of a multipart line"))
         self.align = QCheckBox(tr("Place interval nodes on round KP values"))
         self.align.setChecked(True)
         self.analysis = QCheckBox(tr("Add slope, turn angle and bend radius"))
@@ -162,6 +163,7 @@ class LineNodeProcessorDialog(QDialog):
         f.addRow("", self.vertices)
         f.addRow(tr("Start KP"), self.kp_start)
         f.addRow("", self.reverse)
+        f.addRow("", self.restart)
         f.addRow("", self.align)
         f.addRow(tr("Decimal places"), self.decimals)
         f.addRow("", self.analysis)
@@ -213,7 +215,7 @@ class LineNodeProcessorDialog(QDialog):
         return {"continuous": self.continuous, "attrs": self.attrs, "step": self.step, "vertices": self.vertices,
                 "align": self.align, "decimals": self.decimals, "load": self.load, "gpkg": self.gpkg, "csv": self.csv,
                 "shp": self.shp, "html": self.html, "pdf": self.pdf, "xlsx": self.xlsx, "author": self.author,
-                "lang": self.lang, "analysis": self.analysis, "window": self.window, "node_table": self.node_table, "out": self.out}
+                "lang": self.lang, "analysis": self.analysis, "restart": self.restart, "window": self.window, "node_table": self.node_table, "out": self.out}
     # Start KP, direction, title and notes belong to one job, so they are not remembered.
 
     def _restore(self):
@@ -288,6 +290,7 @@ class LineNodeProcessorDialog(QDialog):
         grouped = bool(self.group.currentField())
         self.continuous.setEnabled(grouped)
         self.order.setEnabled(grouped and self.continuous.isChecked())
+        self.restart.setEnabled(not (grouped and self.continuous.isChecked()))
         self.vertices.setEnabled(self.step.value() > 0)
         self.align.setEnabled(self.step.value() > 0)
         self.window.setEnabled(self.analysis.isChecked())
@@ -335,7 +338,8 @@ class LineNodeProcessorDialog(QDialog):
         return {Alg.INPUT: self.line.value(), Alg.GROUP: grouped or None, Alg.CONTINUOUS: bool(grouped) and self.continuous.isChecked(),
                 Alg.ORDER: (self.order.currentField() or None) if grouped and self.continuous.isChecked() else None,
                 Alg.STEP: step, Alg.VERTICES: self.vertices.isChecked(), Alg.KP_START: self.kp_start.value(),
-                Alg.REVERSE: self.reverse.isChecked(), Alg.ALIGN: self.align.isChecked(), Alg.DEM: self.dem.value() or None,
+                Alg.REVERSE: self.reverse.isChecked(),
+                Alg.RESTART: self.restart.isEnabled() and self.restart.isChecked(), Alg.ALIGN: self.align.isChecked(), Alg.DEM: self.dem.value() or None,
                 Alg.BAND: max(1, self.band.currentBand()), Alg.ATTRS: self.attrs.isChecked(), Alg.DECIMALS: self.decimals.value(),
                 Alg.OUTPUT: sink, Alg.FOLDER: folder, Alg.FILES: files, Alg.REPORTS: reports, Alg.PREFIX: name,
                 Alg.TITLE: self.title.text().strip(), Alg.AUTHOR: self.author.text().strip(), Alg.NOTES: self.notes.toPlainText().strip(),

@@ -11,6 +11,8 @@ ZH = {
     "Input line layer": "輸入線圖層",
     "Group field": "群組欄位",
     "KP runs continuously through each group": "同群組多段線連續累計 KP",
+    "Restart KP at every part of a multipart line": "多段線每段重新起算 KP",
+    "KP cannot both run continuously through a group and restart at every part. Choose one.": "「群組連續累計 KP」與「每段重新起算 KP」不能同時使用，請擇一。",
     "Order field for joining lines in a group": "群組內線段的排序欄位",
     "Interval (m), 0 = original vertices only": "取樣間距（m），0 = 只用原始頂點",
     "Keep original vertices": "保留原始頂點",

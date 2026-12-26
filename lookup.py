@@ -32,6 +32,7 @@ class _KpAlgorithm(QgsProcessingAlgorithm):
     KP_START, REVERSE, OUTPUT = "KP_START", "REVERSE", "OUTPUT"
     FOLDER, REPORTS, TITLE, AUTHOR, NOTES, LANG = "OUTPUT_FOLDER", "REPORTS", "REPORT_TITLE", "REPORT_AUTHOR", "REPORT_NOTES", "REPORT_LANGUAGE"
     TABLE, KP_FIELD, ROUTE_FIELD, TEXT, UNIT = "TABLE", "KP_FIELD", "ROUTE_FIELD", "KP_TEXT", "KP_UNIT"
+    RESTART = "RESTART_PARTS"
     LABELLED = True
 
     def createInstance(self):
@@ -63,6 +64,7 @@ class _KpAlgorithm(QgsProcessingAlgorithm):
         self._add(QgsProcessingParameterField(self.GROUP, tr("Route name field"), parentLayerParameterName=self.ROUTES, optional=True))
         self._add(QgsProcessingParameterBoolean(self.CONTINUOUS, tr("Lines with the same route name form one continuous KP"), False))
         self._add(QgsProcessingParameterField(self.ORDER, tr("Order field for joining lines in a group"), parentLayerParameterName=self.ROUTES, optional=True), True)
+        self._add(QgsProcessingParameterBoolean(self.RESTART, tr("Restart KP at every part of a multipart line"), False))
         self._add(num(self.KP_START, tr("Start KP (m)"), num.Double, 0.0))
         self._add(QgsProcessingParameterBoolean(self.REVERSE, tr("Reverse KP direction"), False))
 
@@ -80,6 +82,9 @@ class _KpAlgorithm(QgsProcessingAlgorithm):
 
     def checkParameterValues(self, parameters, context):
         ok, msg = super().checkParameterValues(parameters, context)
+        if ok and self.parameterAsString(parameters, self.GROUP, context) and self.parameterAsBool(parameters, self.CONTINUOUS, context) \
+                and self.parameterAsBool(parameters, self.RESTART, context):
+            return False, tr("KP cannot both run continuously through a group and restart at every part. Choose one.")
         if ok and self.parameterAsEnums(parameters, self.REPORTS, context) and not self.parameterAsString(parameters, self.FOLDER, context):
             return False, tr("Choose an output folder to write files or reports.")
         return ok, msg
@@ -100,6 +105,7 @@ class _KpAlgorithm(QgsProcessingAlgorithm):
         group = self.parameterAsString(parameters, self.GROUP, context)
         order = self.parameterAsString(parameters, self.ORDER, context)
         continuous = bool(group) and self.parameterAsBool(parameters, self.CONTINUOUS, context)
+        restart = self.parameterAsBool(parameters, self.RESTART, context)
         start = self.parameterAsDouble(parameters, self.KP_START, context)
         reverse = self.parameterAsBool(parameters, self.REVERSE, context)
         lines, skipped = read_lines(source, group, order, False, feedback.isCanceled)
@@ -107,7 +113,7 @@ class _KpAlgorithm(QgsProcessingAlgorithm):
             self._warn("{n} feature(s) without usable geometry were skipped.", n=skipped)
         if not lines:
             raise QgsProcessingException(tr("No usable line was found in the input."))
-        self.routes = build_routes(lines, group, continuous, order, start, reverse)
+        self.routes = build_routes(lines, group, continuous, order, start, reverse, restart)
         for _, name, route in self.routes:
             for g in route.gaps:
                 self._warn("{route}: gap of {size:.2f} m at {kp}, before part {part}; the gap is not counted in KP.",
@@ -118,6 +124,7 @@ class _KpAlgorithm(QgsProcessingAlgorithm):
             return rtr("Yes" if v else "No")
         self.settings = [(rtr("Route line layer"), source.sourceName()), (rtr("Coordinate system"), f"{self.crs.authid()} {self.crs.description()}".strip()),
                          (rtr("Route name field"), group or rtr("None")), (rtr("Lines with the same route name form one continuous KP"), yn(continuous)),
+                         (rtr("Restart KP at every part of a multipart line"), yn(restart)),
                          (rtr("Start KP (m)"), format(start, "g") if abs(start) < 1e5 else format(start, ".3f")), (rtr("Reverse KP direction"), yn(reverse))]
 
     def _warn(self, key, /, **kw):
