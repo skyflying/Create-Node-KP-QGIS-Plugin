@@ -4,7 +4,7 @@ Sheets: summary, settings, then one per route with every node and a native profi
 """
 import re
 import zipfile
-from xml.sax.saxutils import escape, quoteattr
+from html import escape
 
 from ..core.naming import UniqueNames
 from .model import check_lines, method_notes, summary_table
@@ -16,6 +16,10 @@ MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG = "http://schemas.openxmlformats.org/package/2006"
 HDR = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+
+
+def quoteattr(text):
+    return '"' + escape(text) + '"'
 
 
 def col(i):

@@ -18,9 +18,21 @@ deprecated=False
 tags=line,sampling,elevation,node,KP,chainage,vertices,report,profile
 license=GPL-3.0-or-later
 changelog=2.0
-    * Results differ from 1.0.1: 3D length, KP, Distance and file names were corrected. See CHANGELOG.md.
-    * New: HTML, PDF and Excel reports; KP to points; points to KP and DCC; cutting by KP range.
-    * New: comparison of elevation rasters, slope, turn angle and bend radius.
-    * New: KP panel with live KP on the map and an interactive elevation profile.
-    * New: Processing algorithms, GeoPackage output, start KP, reversed and continuous KP.
-    * Works on QGIS 3.28 or later and QGIS 4. English and Traditional Chinese.
+    Please note: results differ from 1.0.1
+    * 3D length is no longer rounded segment by segment, which lost length at intervals of 10 m or more.
+    * KP is measured along the line, so self-crossing and closed routes are now correct.
+    * Distance is the along-line length and adds up to KP.
+    * Multipart lines: KP runs through all parts. Turn on "Restart KP at every part of a multipart line" for the 1.0.1 behaviour.
+    * File names keep Chinese and other scripts, so different groups are no longer merged into one file.
+    New
+    * HTML, PDF and Excel reports in English or Traditional Chinese.
+    * KP to points, points to KP and DCC, and cutting lines by KP range.
+    * KP panel: live KP on the map, linked to an interactive elevation profile.
+    * Comparison of elevation rasters from different dates, slope, turn angle and bend radius.
+    * Start KP, reversed direction, continuous KP through a group, nodes on round KP values.
+    * GeoPackage output, Processing algorithms, background runs, Traditional Chinese interface.
+    Fixed
+    * Shapefile number columns were written as text.
+    * An elevation raster could not be left out when the project contained any raster.
+    * Failed Shapefile writes were reported as finished.
+    Works on QGIS 3.28 or later, including QGIS 4.
