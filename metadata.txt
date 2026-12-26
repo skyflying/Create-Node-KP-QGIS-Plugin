@@ -1,9 +1,10 @@
 [general]
 name=Line Node Processor
 qgisMinimumVersion=3.28
-description=Sample points along lines at fixed distance and/or original vertices with KP/azimuth/2D/3D and elevation sampling. GUI in Plugins menu.
-about=Fixed the bug in ver1.0.0
-version=1.0.1
+qgisMaximumVersion=4.99
+description=KP (chainage) tools for lines: nodes with 2D/3D length and elevation, KP and DCC lookup, cutting by KP range, live KP on the map, elevation profile and HTML, PDF or Excel reports.
+about=Samples points along line layers at a fixed interval and/or at the original vertices. Calculates KP, grid azimuth, 2D and 3D length and elevation from a raster. Writes GeoPackage, CSV and Shapefile, plus HTML, PDF and Excel reports with a summary, data checks, elevation profile and plan view. Also converts KP to points and points to KP and DCC, cuts lines by KP range, compares elevation rasters of different dates, calculates slope, turn angle and bend radius, and shows KP on the map linked to an interactive profile. All calculations are available in Processing. Interface in English and Traditional Chinese.
+version=2.0
 author=Mingyi Hsu
 email=skyflying07@gmail.com
 category=Analysis
@@ -14,5 +15,12 @@ hasProcessingProvider=yes
 icon=icons/icon.ico
 experimental=False
 deprecated=False
-tags=line,sampling,elevation,node,KP,vertices
+tags=line,sampling,elevation,node,KP,chainage,vertices,report,profile
 license=GPL-3.0-or-later
+changelog=2.0
+    * Results differ from 1.0.1: 3D length, KP, Distance and file names were corrected. See CHANGELOG.md.
+    * New: HTML, PDF and Excel reports; KP to points; points to KP and DCC; cutting by KP range.
+    * New: comparison of elevation rasters, slope, turn angle and bend radius.
+    * New: KP panel with live KP on the map and an interactive elevation profile.
+    * New: Processing algorithms, GeoPackage output, start KP, reversed and continuous KP.
+    * Works on QGIS 3.28 or later and QGIS 4. English and Traditional Chinese.
