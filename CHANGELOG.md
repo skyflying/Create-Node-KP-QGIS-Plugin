@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+- Excel report: use `html.escape`, which avoids a false alarm in the security scan of plugins.qgis.org. Results are the same as in 2.0.
+
 ## 2.0
 
 ### Results that differ from 1.0.1
